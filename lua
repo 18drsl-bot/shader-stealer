@@ -1,10 +1,15 @@
 -- Shader Saver with saved profile list
 --
--- Profiles:
--- executor workspace/ShaderSaver/profiles/
+-- Profiles are saved as Lua scripts you can run on their own:
+-- executor workspace/ShaderSaver/profiles/<name>.lua
 --
 -- Previous version:
 -- executor workspace/ShaderSaver/settings.txt
+
+-- Needed when this runs from autoexec, before the game has loaded.
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
 
 local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
@@ -20,8 +25,10 @@ local EFFECT_PREFIX = "ShaderSaver_"
 
 local ROOT_FOLDER = "ShaderSaver"
 local PROFILE_FOLDER = ROOT_FOLDER .. "/profiles"
+local LAST_FILE = ROOT_FOLDER .. "/last.txt"
 local OLD_SETTINGS_FILE = ROOT_FOLDER .. "/settings.txt"
 
+-- Only used to read profiles made by the older version of this script.
 local defaults = {
     enabled = true,
     bloomIntensity = 0.5,
@@ -32,11 +39,199 @@ local defaults = {
     saturation = 0.15,
 }
 
-local settings = {}
+-- Everything that gets copied from a game.
+local LIGHTING_PROPERTIES = {
+    "Ambient", "OutdoorAmbient", "Brightness", "ClockTime",
+    "ColorShift_Top", "ColorShift_Bottom", "EnvironmentDiffuseScale",
+    "EnvironmentSpecularScale", "ExposureCompensation", "FogColor",
+    "FogStart", "FogEnd", "GeographicLatitude", "GlobalShadows",
+    "ShadowSoftness",
+}
 
-for key, value in pairs(defaults) do
-    settings[key] = value
+local EFFECT_PROPERTIES = {
+    BloomEffect = { "Intensity", "Size", "Threshold" },
+    BlurEffect = { "Size" },
+    ColorCorrectionEffect = { "Brightness", "Contrast", "Saturation", "TintColor" },
+    ColorGradingEffect = { "TonemapperPreset" },
+    DepthOfFieldEffect = { "FarIntensity", "FocusDistance", "InFocusRadius", "NearIntensity" },
+    SunRaysEffect = { "Intensity", "Spread" },
+}
+
+local SCENE_PROPERTIES = {
+    Atmosphere = { "Density", "Offset", "Color", "Decay", "Glare", "Haze" },
+    Sky = {
+        "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp",
+        "SunTextureId", "MoonTextureId", "SunAngularSize", "MoonAngularSize",
+        "StarCount", "CelestialBodiesShown",
+    },
+}
+
+-- Shared with the saved shader files, so only one shader runs at a time.
+local env = type(getgenv) == "function" and getgenv() or _G
+local restart = nil -- turns the last shader back on
+
+-- This part is written into every saved file. It shows the shader.
+local ENGINE = [==[
+-- You do not need to change anything below this line.
+if not game:IsLoaded() then
+    game.Loaded:Wait()
 end
+
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local env = type(getgenv) == "function" and getgenv() or _G
+
+local PREFIX = "ShaderSaver_"
+local LOOP_NAME = "ShaderSaver_Keep"
+
+local POST_EFFECTS = {
+    BloomEffect = true, BlurEffect = true, ColorCorrectionEffect = true,
+    ColorGradingEffect = true, DepthOfFieldEffect = true, SunRaysEffect = true,
+}
+local SCENE_OBJECTS = { Sky = true, Atmosphere = true }
+
+local owned, original, disabled, removed = {}, {}, {}, {}
+
+local function set(object, property, value)
+    object[property] = value
+end
+
+local function hideGameShader(container)
+    for _, object in ipairs(container:GetChildren()) do
+        if object.Name:sub(1, #PREFIX) ~= PREFIX then
+            if POST_EFFECTS[object.ClassName] and object.Enabled then
+                disabled[object] = true
+                object.Enabled = false
+            elseif SCENE_OBJECTS[object.ClassName] then
+                removed[object] = container
+                object.Parent = nil
+            end
+        end
+    end
+end
+
+local function showEffect(index, info)
+    local object = owned[index]
+
+    if not object or object.Parent ~= Lighting then
+        object = Instance.new(info.class)
+        object.Name = PREFIX .. index .. "_" .. info.class
+        owned[index] = object
+    end
+
+    for property, value in pairs(info) do
+        if property ~= "class" then
+            pcall(set, object, property, value)
+        end
+    end
+
+    if POST_EFFECTS[info.class] then
+        object.Enabled = true
+    end
+
+    if object.Parent ~= Lighting then
+        object.Parent = Lighting
+    end
+end
+
+local function apply()
+    if not keepGameShader then
+        pcall(hideGameShader, Lighting)
+
+        if workspace.CurrentCamera then
+            pcall(hideGameShader, workspace.CurrentCamera)
+        end
+
+        for property, value in pairs(lighting) do
+            pcall(set, Lighting, property, value)
+        end
+    end
+
+    for index, info in ipairs(effects) do
+        pcall(showEffect, index, info)
+    end
+end
+
+-- Remember this shader, and bring it back after changing servers.
+local AFTER_TELEPORT = [[
+local ok, name = pcall(readfile, "ShaderSaver/last.txt")
+if ok and name ~= "" then
+    for _, extension in ipairs({ ".lua", ".txt" }) do
+        local path = "ShaderSaver/profiles/" .. name .. extension
+        if isfile(path) then
+            loadstring(readfile(path))()
+            break
+        end
+    end
+end
+]]
+
+local function remember()
+    pcall(function()
+        writefile("ShaderSaver/last.txt", shaderName)
+    end)
+
+    local queue = queue_on_teleport or queueonteleport
+        or (type(syn) == "table" and syn.queue_on_teleport)
+
+    if queue and not env.ShaderSaverQueued then
+        env.ShaderSaverQueued = pcall(queue, AFTER_TELEPORT)
+    end
+end
+
+local start
+
+local function stop()
+    pcall(function()
+        RunService:UnbindFromRenderStep(LOOP_NAME)
+    end)
+
+    for _, object in pairs(owned) do
+        pcall(object.Destroy, object)
+    end
+
+    for property, value in pairs(original) do
+        pcall(set, Lighting, property, value)
+    end
+
+    for object in pairs(disabled) do
+        pcall(set, object, "Enabled", true)
+    end
+
+    for object, container in pairs(removed) do
+        pcall(set, object, "Parent", container)
+    end
+
+    owned, original, disabled, removed = {}, {}, {}, {}
+    env.ShaderSaverStop = nil
+
+    return start
+end
+
+function start()
+    if env.ShaderSaverStop then
+        env.ShaderSaverStop()
+    end
+
+    if not keepGameShader then
+        for property in pairs(lighting) do
+            pcall(function()
+                original[property] = Lighting[property]
+            end)
+        end
+    end
+
+    env.ShaderSaverStop = stop
+
+    apply()
+
+    -- Put the shader back every frame, right before the screen is drawn.
+    RunService:BindToRenderStep(LOOP_NAME, Enum.RenderPriority.Last.Value, apply)
+    remember()
+end
+
+start()
+]==]
 
 local function supportsFiles()
     return type(writefile) == "function"
@@ -77,58 +272,310 @@ local function cleanName(name)
     return name
 end
 
-local function applyLoadedSettings(loaded)
-    if type(loaded) ~= "table" then
-        return false
+local function isOurs(object)
+    return object.Name:sub(1, #EFFECT_PREFIX) == EFFECT_PREFIX
+end
+
+local function readProperties(object, names, result)
+    for _, property in ipairs(names) do
+        pcall(function()
+            result[property] = object[property]
+        end)
     end
 
-    for key, defaultValue in pairs(defaults) do
-        local value = loaded[key]
+    return result
+end
 
-        if type(value) == type(defaultValue) then
-            if type(value) ~= "number"
-                or (value == value and value > -math.huge and value < math.huge) then
-                settings[key] = value
+-- Copy the look of the game you are in right now.
+local function captureShader()
+    local data = {
+        keepGameShader = false,
+        lighting = readProperties(Lighting, LIGHTING_PROPERTIES, {}),
+        effects = {},
+    }
+
+    -- Games can put effects in Lighting or in the camera.
+    local containers = { Lighting }
+
+    if workspace.CurrentCamera then
+        table.insert(containers, workspace.CurrentCamera)
+    end
+
+    for _, container in ipairs(containers) do
+        for _, object in ipairs(container:GetChildren()) do
+            local class = object.ClassName
+            local names = SCENE_PROPERTIES[class]
+
+            if EFFECT_PROPERTIES[class] and object.Enabled then
+                names = EFFECT_PROPERTIES[class]
+            end
+
+            if names and not isOurs(object) then
+                table.insert(
+                    data.effects,
+                    readProperties(object, names, { class = class })
+                )
             end
         end
     end
 
+    return data
+end
+
+-- Turning a shader into Lua code ------------------------------------------
+
+local function valueToLua(value)
+    local kind = typeof(value)
+
+    if kind == "Color3" then
+        return string.format("Color3.new(%.6g, %.6g, %.6g)", value.R, value.G, value.B)
+    elseif kind == "EnumItem" then
+        return '"' .. value.Name .. '"'
+    elseif kind == "number" and value == value then
+        return string.format("%.6g", math.clamp(value, -1e9, 1e9))
+    elseif kind == "boolean" then
+        return tostring(value)
+    elseif kind == "string" then
+        local text = value:gsub("%c", ""):gsub("\\", "\\\\"):gsub('"', '\\"')
+        return '"' .. text .. '"'
+    end
+
+    return nil
+end
+
+local function shaderToLua(data, name)
+    local lines = {
+        "-- Shader: " .. name:gsub("%c", ""),
+        "-- Made with Shader Saver. Run this file in your executor to show it.",
+        "",
+        "local shaderName = " .. valueToLua(name),
+        "local keepGameShader = " .. tostring(data.keepGameShader == true),
+        "",
+        "local lighting = {",
+    }
+
+    local function addProperties(values, names, indent)
+        for _, property in ipairs(names) do
+            local text = valueToLua(values[property])
+
+            if text then
+                table.insert(lines, indent .. property .. " = " .. text .. ",")
+            end
+        end
+    end
+
+    addProperties(data.lighting, LIGHTING_PROPERTIES, "    ")
+    table.insert(lines, "}")
+    table.insert(lines, "")
+    table.insert(lines, "local effects = {")
+
+    for _, info in ipairs(data.effects) do
+        table.insert(lines, "    {")
+        table.insert(lines, '        class = "' .. info.class .. '",')
+        addProperties(
+            info,
+            EFFECT_PROPERTIES[info.class] or SCENE_PROPERTIES[info.class],
+            "        "
+        )
+        table.insert(lines, "    },")
+    end
+
+    table.insert(lines, "}")
+    table.insert(lines, "")
+
+    return table.concat(lines, "\n") .. "\n" .. ENGINE
+end
+
+-- Reading a saved Lua file back. Only the values are read, so clicking a
+-- profile in the list never runs unknown code from the file.
+local function luaToValue(text)
+    if text == "true" or text == "false" then
+        return text == "true"
+    end
+
+    local quoted = text:match('^"(.*)"$')
+
+    if quoted then
+        return (quoted:gsub("\\(.)", "%1"))
+    end
+
+    local r, g, b = text:match("^Color3%.new%(([^,]+),([^,]+),([^,]+)%)$")
+
+    if r and tonumber(r) and tonumber(g) and tonumber(b) then
+        return Color3.new(tonumber(r), tonumber(g), tonumber(b))
+    end
+
+    return tonumber(text)
+end
+
+local function luaToShader(contents)
+    local data = { keepGameShader = false, lighting = {}, effects = {} }
+    local section
+    local target
+    local foundLighting, foundEffects = false, false
+
+    for line in contents:gmatch("[^\r\n]+") do
+        if line:match("^local keepGameShader = true") then
+            data.keepGameShader = true
+        elseif line:match("^local lighting = {") then
+            section, target, foundLighting = "lighting", data.lighting, true
+        elseif line:match("^local effects = {") then
+            section, target, foundEffects = "effects", nil, true
+        elseif line:match("^}") then
+            if section == "effects" then
+                break
+            end
+            section, target = nil, nil
+        elseif section == "effects" and line:match("^%s+{%s*$") then
+            target = {}
+            table.insert(data.effects, target)
+        elseif target then
+            local key, text = line:match("^%s+([%w_]+)%s*=%s*(.-),?%s*$")
+
+            if key then
+                target[key] = luaToValue(text)
+            end
+        end
+    end
+
+    if not foundLighting or not foundEffects then
+        return nil
+    end
+
+    for _, info in ipairs(data.effects) do
+        if not info.class
+            or not (EFFECT_PROPERTIES[info.class] or SCENE_PROPERTIES[info.class]) then
+            return nil
+        end
+    end
+
+    return data
+end
+
+-- Reading files from older versions of this script -------------------------
+
+local function convertOldSettings(loaded)
+    local values = {}
+
+    for key, defaultValue in pairs(defaults) do
+        values[key] = defaultValue
+
+        if type(loaded[key]) == type(defaultValue) then
+            values[key] = loaded[key]
+        end
+    end
+
+    return {
+        keepGameShader = true,
+        lighting = {},
+        effects = {
+            {
+                class = "BloomEffect",
+                Intensity = values.bloomIntensity,
+                Size = values.bloomSize,
+                Threshold = values.bloomThreshold,
+            },
+            {
+                class = "ColorCorrectionEffect",
+                Brightness = values.brightness,
+                Contrast = values.contrast,
+                Saturation = values.saturation,
+            },
+        },
+    }
+end
+
+local function decodeOldValues(values, result)
+    for property, value in pairs(values) do
+        if type(value) == "table" and value.color then
+            result[property] = Color3.new(value.color[1], value.color[2], value.color[3])
+        elseif type(value) == "table" then
+            result[property] = value.enum
+        else
+            result[property] = value
+        end
+    end
+
+    return result
+end
+
+local function jsonToShader(contents)
+    local loaded = HttpService:JSONDecode(contents)
+
+    if type(loaded) ~= "table" then
+        return nil
+    end
+
+    if loaded.version ~= 2 then
+        for key in pairs(defaults) do
+            if loaded[key] ~= nil then
+                return convertOldSettings(loaded)
+            end
+        end
+        return nil
+    end
+
+    local data = {
+        keepGameShader = loaded.overlay == true,
+        lighting = decodeOldValues(loaded.lighting, {}),
+        effects = {},
+    }
+
+    for _, info in ipairs(loaded.effects) do
+        if not (EFFECT_PROPERTIES[info.class] or SCENE_PROPERTIES[info.class]) then
+            return nil
+        end
+
+        table.insert(
+            data.effects,
+            decodeOldValues(info.properties, { class = info.class })
+        )
+    end
+
+    return data
+end
+
+-- Saving, loading and deleting ---------------------------------------------
+
+-- Write the code and check it is really there. Some executors block .lua
+-- files, so use .txt (with the same code inside) if that happens.
+local function writeShaderFile(name, code)
+    local problem = "the file was not created"
+
+    for _, extension in ipairs({ ".lua", ".txt" }) do
+        local path = PROFILE_FOLDER .. "/" .. name .. extension
+        local ok, result = pcall(function()
+            writefile(path, code)
+            return isfile(path) and #readfile(path) > 0
+        end)
+
+        if ok and result then
+            return path, name .. extension
+        elseif not ok then
+            problem = tostring(result)
+        end
+    end
+
+    error(problem, 0)
+end
+
+local function copyCode(path)
+    local copy = type(setclipboard) == "function" and setclipboard
+        or type(toclipboard) == "function" and toclipboard
+
+    if not copy then
+        return false, "Your executor does not support copying."
+    end
+
+    local ok = pcall(function()
+        copy(readfile(path))
+    end)
+
+    if not ok then
+        return false, "Could not copy the code."
+    end
+
     return true
-end
-
-local function getEffect(className, name)
-    local effect = Lighting:FindFirstChild(name)
-
-    if effect and not effect:IsA(className) then
-        effect:Destroy()
-        effect = nil
-    end
-
-    if not effect then
-        effect = Instance.new(className)
-        effect.Name = name
-        effect.Parent = Lighting
-    end
-
-    return effect
-end
-
-local function applyShader()
-    local bloom = getEffect("BloomEffect", EFFECT_PREFIX .. "Bloom")
-    bloom.Enabled = settings.enabled
-    bloom.Intensity = settings.bloomIntensity
-    bloom.Size = settings.bloomSize
-    bloom.Threshold = settings.bloomThreshold
-
-    local color = getEffect(
-        "ColorCorrectionEffect",
-        EFFECT_PREFIX .. "Color"
-    )
-
-    color.Enabled = settings.enabled
-    color.Brightness = settings.brightness
-    color.Contrast = settings.contrast
-    color.Saturation = settings.saturation
 end
 
 local function saveProfile(name)
@@ -144,70 +591,101 @@ local function saveProfile(name)
         return false, "Enter a profile name first."
     end
 
-    local ok, err = pcall(function()
-        local path = PROFILE_FOLDER .. "/" .. name .. ".json"
-        writefile(path, HttpService:JSONEncode(settings))
+    -- Always copy the game's own shader. If a loaded shader is on, take it
+    -- off for a moment (too short to see) and put it straight back.
+    local turnBackOn = env.ShaderSaverStop and env.ShaderSaverStop()
+    local captured, data = pcall(captureShader)
+
+    if turnBackOn then
+        turnBackOn()
+    end
+
+    if not captured then
+        return false, "Could not copy the shader: " .. tostring(data)
+    end
+
+    local ok, err, filename = pcall(function()
+        return writeShaderFile(name, shaderToLua(data, name))
     end)
 
     if not ok then
         return false, "Could not save: " .. tostring(err)
     end
 
-    return true, "Saved profile: " .. name
+    return true, "Saved this game's shader: " .. filename
 end
 
-local function loadProfile(path)
-    local ok, result = pcall(function()
-        local contents = readfile(path)
-        return HttpService:JSONDecode(contents)
+local function deleteProfile(paths)
+    if type(delfile) ~= "function" then
+        return false, "Your executor does not support deleting files."
+    end
+
+    for _, path in ipairs(paths) do
+        local ok, err = pcall(delfile, path)
+
+        if not ok then
+            return false, "Could not delete: " .. tostring(err)
+        end
+    end
+
+    return true
+end
+
+local function showShader(data, name)
+    if type(loadstring) ~= "function" then
+        return false, "Your executor does not support loadstring."
+    end
+
+    local ok, err = pcall(function()
+        assert(loadstring(shaderToLua(data, name)))()
     end)
 
-    if not ok or not applyLoadedSettings(result) then
-        return false, "Could not load that profile."
+    if not ok then
+        return false, "Could not show the shader: " .. tostring(err)
     end
 
-    local applied = pcall(applyShader)
+    return true, "Loaded: " .. name
+end
 
-    if not applied then
-        return false, "Profile loaded, but the effects could not be applied."
+local function loadProfile(path, name)
+    local ok, data = pcall(function()
+        local contents = readfile(path)
+
+        if path:match("%.json$") then
+            return jsonToShader(contents)
+        end
+
+        return luaToShader(contents)
+    end)
+
+    if not ok or not data then
+        return false, "Could not read that profile."
     end
 
-    return true, "Profile loaded."
+    return showShader(data, name)
 end
 
 local function loadPreviousSettings()
-    local ok, result = pcall(function()
+    local ok, data = pcall(function()
         local loaded = {}
         local contents = readfile(OLD_SETTINGS_FILE)
 
         for line in contents:gmatch("[^\r\n]+") do
             local key, value = line:match("^([^=]+)=(.+)$")
 
-            if key and defaults[key] ~= nil then
-                if type(defaults[key]) == "boolean" then
-                    if value == "true" or value == "false" then
-                        loaded[key] = value == "true"
-                    end
-                else
-                    loaded[key] = tonumber(value)
-                end
+            if key and type(defaults[key]) == "number" then
+                loaded[key] = tonumber(value)
             end
         end
 
-        return loaded
+        return convertOldSettings(loaded)
     end)
 
-    if not ok or not applyLoadedSettings(result) then
+    if not ok then
         return false, "Could not load previous settings."
     end
 
-    local applied = pcall(applyShader)
-
-    if not applied then
-        return false, "Settings loaded, but the effects could not be applied."
-    end
-
-    return true, "Previous settings loaded."
+    return showShader(data, "Previous settings")
 end
 
 -- Replace the previous GUI if this script is run again.
@@ -215,6 +693,19 @@ local oldGui = playerGui:FindFirstChild(GUI_NAME)
 
 if oldGui then
     oldGui:Destroy()
+
+    -- Give the old copy a moment to put the game's look back.
+    RunService.Heartbeat:Wait()
+    RunService.Heartbeat:Wait()
+end
+
+-- Clean up after older versions, but keep a shader that is still running.
+if not env.ShaderSaverStop then
+    for _, object in ipairs(Lighting:GetChildren()) do
+        if isOurs(object) then
+            object:Destroy()
+        end
+    end
 end
 
 local gui = Instance.new("ScreenGui")
@@ -224,8 +715,8 @@ gui.Parent = playerGui
 
 local frame = Instance.new("Frame")
 frame.Name = "Window"
-frame.Size = UDim2.fromOffset(320, 400)
-frame.Position = UDim2.new(0.5, -160, 0.5, -200)
+frame.Size = UDim2.fromOffset(320, 440)
+frame.Position = UDim2.new(0.5, -160, 0.5, -220)
 frame.BackgroundColor3 = Color3.fromRGB(30, 32, 40)
 frame.BorderSizePixel = 0
 frame.Parent = gui
@@ -238,7 +729,7 @@ local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, 0, 0, 42)
 title.BackgroundColor3 = Color3.fromRGB(45, 48, 60)
 title.BorderSizePixel = 0
-title.Text = "Shader Saver  •  Drag here"
+title.Text = "Shader Saver v5  •  Drag here"
 title.TextColor3 = Color3.new(1, 1, 1)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 14
@@ -357,34 +848,110 @@ status.Font = Enum.Font.Gotham
 status.TextSize = 12
 status.Parent = frame
 
+local pathLabel = Instance.new("TextLabel")
+pathLabel.Size = UDim2.new(1, -30, 0, 36)
+pathLabel.Position = UDim2.fromOffset(15, 395)
+pathLabel.BackgroundTransparency = 1
+pathLabel.Text = "Files are saved in your executor's folder:\nworkspace/" .. PROFILE_FOLDER
+pathLabel.TextColor3 = Color3.fromRGB(150, 190, 255)
+pathLabel.TextWrapped = true
+pathLabel.Font = Enum.Font.Gotham
+pathLabel.TextSize = 12
+pathLabel.Parent = frame
+
 local function updateToggle()
-    toggle.Text = settings.enabled and "Shader: ON" or "Shader: OFF"
-    toggle.BackgroundColor3 = settings.enabled
+    local active = env.ShaderSaverStop ~= nil
+
+    toggle.Text = active and "Loaded shader: ON" or "Loaded shader: OFF"
+    toggle.BackgroundColor3 = active
         and Color3.fromRGB(55, 145, 95)
         or Color3.fromRGB(145, 65, 65)
 end
 
-local function addProfileButton(label, callback)
+local function addProfileButton(label, callback, onDelete, onCopy)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 32)
+    row.BackgroundTransparency = 1
+    row.BorderSizePixel = 0
+    row.Parent = list
+
     local button = Instance.new("TextButton")
-    button.Size = UDim2.new(1, 0, 0, 32)
+    button.Size = UDim2.new(1, onDelete and -98 or 0, 1, 0)
+    button.TextTruncate = Enum.TextTruncate.AtEnd
     button.BackgroundColor3 = Color3.fromRGB(65, 68, 82)
     button.BorderSizePixel = 0
     button.Text = label
     button.TextColor3 = Color3.new(1, 1, 1)
     button.Font = Enum.Font.Gotham
     button.TextSize = 13
-    button.Parent = list
+    button.Parent = row
 
     local buttonCorner = Instance.new("UICorner")
     buttonCorner.CornerRadius = UDim.new(0, 6)
     buttonCorner.Parent = button
 
     button.MouseButton1Click:Connect(callback)
+
+    if not onDelete then
+        return
+    end
+
+    local copyButton = Instance.new("TextButton")
+    copyButton.Size = UDim2.new(0, 44, 1, 0)
+    copyButton.Position = UDim2.new(1, -93, 0, 0)
+    copyButton.BackgroundColor3 = Color3.fromRGB(65, 100, 175)
+    copyButton.BorderSizePixel = 0
+    copyButton.Text = "Copy"
+    copyButton.TextColor3 = Color3.new(1, 1, 1)
+    copyButton.Font = Enum.Font.GothamBold
+    copyButton.TextSize = 12
+    copyButton.Parent = row
+
+    local copyCorner = Instance.new("UICorner")
+    copyCorner.CornerRadius = UDim.new(0, 6)
+    copyCorner.Parent = copyButton
+
+    copyButton.MouseButton1Click:Connect(onCopy)
+
+    local deleteButton = Instance.new("TextButton")
+    deleteButton.Size = UDim2.new(0, 44, 1, 0)
+    deleteButton.Position = UDim2.new(1, -44, 0, 0)
+    deleteButton.BackgroundColor3 = Color3.fromRGB(145, 65, 65)
+    deleteButton.BorderSizePixel = 0
+    deleteButton.Text = "X"
+    deleteButton.TextColor3 = Color3.new(1, 1, 1)
+    deleteButton.Font = Enum.Font.GothamBold
+    deleteButton.TextSize = 12
+    deleteButton.Parent = row
+
+    local deleteCorner = Instance.new("UICorner")
+    deleteCorner.CornerRadius = UDim.new(0, 6)
+    deleteCorner.Parent = deleteButton
+
+    -- First click asks, second click deletes.
+    local confirming = false
+
+    deleteButton.MouseButton1Click:Connect(function()
+        if confirming then
+            onDelete()
+            return
+        end
+
+        confirming = true
+        deleteButton.Text = "Sure?"
+
+        task.delay(3, function()
+            confirming = false
+            deleteButton.Text = "X"
+        end)
+    end)
 end
 
-local function refreshProfiles()
+local refreshProfiles
+
+function refreshProfiles()
     for _, child in ipairs(list:GetChildren()) do
-        if child:IsA("TextButton") then
+        if child:IsA("Frame") then
             child:Destroy()
         end
     end
@@ -404,16 +971,55 @@ local function refreshProfiles()
     end
 
     local profiles = {}
+    local byName = {}
 
     for _, path in ipairs(files) do
-        local filename = path:match("([^/\\]+)$")
-        local name = filename and filename:match("^(.*)%.json$")
+        local filename = path:match("([^/\\]+)$") or ""
+        local name, extension = filename:match("^(.*)%.(%a+)$")
 
-        if name then
-            table.insert(profiles, {
-                name = name,
-                path = path,
-            })
+        if name and (extension == "lua" or extension == "txt" or extension == "json") then
+            local profile = byName[name]
+
+            if not profile then
+                profile = { name = name, files = {} }
+                byName[name] = profile
+                table.insert(profiles, profile)
+            end
+
+            table.insert(profile.files, path)
+
+            if not profile.path or extension == "lua"
+                or (extension == "txt" and profile.path:match("%.json$")) then
+                profile.path = path
+            end
+        end
+    end
+
+    -- Update files from older versions so they have the newest code.
+    for _, profile in ipairs(profiles) do
+        if not profile.path:match("%.json$") then
+            pcall(function()
+                local contents = readfile(profile.path)
+                local data = not contents:find("\nlocal shaderName = ", 1, true)
+                    and luaToShader(contents)
+
+                if data then
+                    writefile(profile.path, shaderToLua(data, profile.name))
+                end
+            end)
+        elseif profile.path:match("%.json$") then
+            pcall(function()
+                local data = jsonToShader(readfile(profile.path))
+
+                if data then
+                    local newPath = writeShaderFile(
+                        profile.name,
+                        shaderToLua(data, profile.name)
+                    )
+                    table.insert(profile.files, newPath)
+                    profile.path = newPath
+                end
+            end)
         end
     end
 
@@ -425,15 +1031,25 @@ local function refreshProfiles()
         local selectedProfile = profile
 
         addProfileButton(selectedProfile.name, function()
-            local loaded, result = loadProfile(selectedProfile.path)
-            status.Text = loaded
-                and ("Loaded: " .. selectedProfile.name)
-                or result
+            local _, result = loadProfile(selectedProfile.path, selectedProfile.name)
+            status.Text = result
 
-            if loaded then
-                nameBox.Text = selectedProfile.name
-                updateToggle()
+            updateToggle()
+        end, function()
+            local deleted, result = deleteProfile(selectedProfile.files)
+
+            if deleted then
+                refreshProfiles()
             end
+
+            status.Text = deleted
+                and ("Deleted: " .. selectedProfile.name)
+                or result
+        end, function()
+            local copied, result = copyCode(selectedProfile.path)
+            status.Text = copied
+                and "Lua code copied! Paste it into your executor and run it."
+                or result
         end)
     end
 
@@ -445,17 +1061,14 @@ local function refreshProfiles()
 
     if oldExists then
         addProfileButton("Previous settings", function()
-            local loaded, result = loadPreviousSettings()
+            local _, result = loadPreviousSettings()
             status.Text = result
-
-            if loaded then
-                updateToggle()
-            end
+            updateToggle()
         end)
     end
 
     if #profiles == 0 and not oldExists then
-        status.Text = "No saved shaders yet. Enter a name and press Save."
+        status.Text = "Enter a name and press Save to copy this game's shader."
     else
         status.Text = "Click a saved shader to load it."
     end
@@ -474,11 +1087,18 @@ layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
 end)
 
 toggle.MouseButton1Click:Connect(function()
-    settings.enabled = not settings.enabled
-    updateToggle()
-    applyShader()
+    if env.ShaderSaverStop then
+        restart = env.ShaderSaverStop()
+        pcall(writefile, LAST_FILE, "") -- do not bring it back next time
+        status.Text = "Loaded shader is off."
+    elseif restart then
+        restart()
+        status.Text = "Loaded shader is on."
+    else
+        status.Text = "Click a saved shader first."
+    end
 
-    status.Text = "Shader updated. Press Save to update a profile."
+    updateToggle()
 end)
 
 saveButton.MouseButton1Click:Connect(function()
@@ -537,25 +1157,44 @@ dragConnection = UserInputService.InputChanged:Connect(function(input)
     end
 end)
 
-updateToggle()
-applyShader()
 refreshProfiles()
 
--- Restore the shader if the game removes or changes it.
-local elapsed = 0
-local restoreConnection
+-- Bring back the last shader that was on.
+if not env.ShaderSaverStop and supportsFiles() then
+    local ok, name = pcall(readfile, LAST_FILE)
 
-restoreConnection = RunService.Heartbeat:Connect(function(deltaTime)
+    if ok and name ~= "" then
+        for _, extension in ipairs({ ".lua", ".txt" }) do
+            local path = PROFILE_FOLDER .. "/" .. name .. extension
+            local found, exists = pcall(isfile, path)
+
+            if found and exists then
+                local _, message = loadProfile(path, name)
+                status.Text = message
+                break
+            end
+        end
+    end
+end
+
+updateToggle()
+
+-- Keep the ON/OFF button correct. The shader itself keeps running even if
+-- the game removes this window.
+local elapsed = 0
+local updateConnection
+
+updateConnection = RunService.Heartbeat:Connect(function(deltaTime)
     if not gui.Parent then
-        restoreConnection:Disconnect()
+        updateConnection:Disconnect()
         dragConnection:Disconnect()
         return
     end
 
     elapsed = elapsed + deltaTime
 
-    if elapsed >= 1 then
+    if elapsed >= 0.5 then
         elapsed = 0
-        pcall(applyShader)
+        updateToggle()
     end
 end)
