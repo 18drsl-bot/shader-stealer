@@ -25,7 +25,9 @@ local EFFECT_PREFIX = "ShaderSaver_"
 
 local ROOT_FOLDER = "ShaderSaver"
 local PROFILE_FOLDER = ROOT_FOLDER .. "/profiles"
-local LAST_FILE = ROOT_FOLDER .. "/last.txt"
+
+-- Each game remembers its own shader, so it never follows you to other games.
+local LAST_FILE = ROOT_FOLDER .. "/last_" .. tostring(game.GameId) .. ".txt"
 local OLD_SETTINGS_FILE = ROOT_FOLDER .. "/settings.txt"
 
 -- Only used to read profiles made by the older version of this script.
@@ -152,9 +154,13 @@ local function apply()
     end
 end
 
--- Remember this shader, and bring it back after changing servers.
+-- Remember this shader for this game only, and bring it back after changing
+-- servers. In a different game this finds nothing and does nothing.
 local AFTER_TELEPORT = [[
-local ok, name = pcall(readfile, "ShaderSaver/last.txt")
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+local ok, name = pcall(readfile, "ShaderSaver/last_" .. tostring(game.GameId) .. ".txt")
 if ok and name ~= "" then
     for _, extension in ipairs({ ".lua", ".txt" }) do
         local path = "ShaderSaver/profiles/" .. name .. extension
@@ -168,7 +174,7 @@ end
 
 local function remember()
     pcall(function()
-        writefile("ShaderSaver/last.txt", shaderName)
+        writefile("ShaderSaver/last_" .. tostring(game.GameId) .. ".txt", shaderName)
     end)
 
     local queue = queue_on_teleport or queueonteleport
@@ -729,7 +735,7 @@ local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, 0, 0, 42)
 title.BackgroundColor3 = Color3.fromRGB(45, 48, 60)
 title.BorderSizePixel = 0
-title.Text = "Shader Saver v5  •  Drag here"
+title.Text = "Shader Saver v6  •  Drag here"
 title.TextColor3 = Color3.new(1, 1, 1)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 14
@@ -1000,7 +1006,7 @@ function refreshProfiles()
         if not profile.path:match("%.json$") then
             pcall(function()
                 local contents = readfile(profile.path)
-                local data = not contents:find("\nlocal shaderName = ", 1, true)
+                local data = not contents:find("ShaderSaver/last_", 1, true)
                     and luaToShader(contents)
 
                 if data then
@@ -1159,7 +1165,7 @@ end)
 
 refreshProfiles()
 
--- Bring back the last shader that was on.
+-- Bring back the last shader that was on in this game.
 if not env.ShaderSaverStop and supportsFiles() then
     local ok, name = pcall(readfile, LAST_FILE)
 
